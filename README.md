@@ -95,6 +95,7 @@ cswap auto --threshold 80            # switch earlier
 cswap auto --weekly-threshold 97     # let the weekly window run higher before switching
 cswap auto --model Fable             # also switch when the Fable weekly limit is hit
 cswap auto --strategy weekly-first   # spend the soonest-expiring weekly quota first
+cswap auto --strategy deadline       # drain each weekly window before it resets; urgent accounts first
 cswap auto --once                    # single check-and-switch, for cron/scripts
 cswap auto --dry-run                 # log what it would do, never switch
 ```
@@ -112,6 +113,7 @@ Claude Code may pause an open session after an account switch. If you want it to
 | `weekly-first` | same as `best` | the account whose weekly window resets soonest |
 | `consume-first` | at the threshold, and earlier whenever an account that resets sooner has room | the account whose weekly window resets soonest |
 | `priority-consume-first` | whenever a higher-tier account is usable | your highest tier (`cswap priority`), then the soonest weekly reset |
+| `deadline` | when a window reaches its line (weekly: `--weekly-threshold`, else 98% at threshold 90 per account; 5h: threshold), and earlier for urgent or sooner-resetting accounts with 5h room | must-start-now accounts first, then soonest weekly reset; emergencies pick most room left with 1.6.0 near-limit safety |
 
 The weekly ones exist because weekly quota left unused at its reset is lost.
 

@@ -138,6 +138,16 @@ class TestLoadSettings:
         set_setting(tmp_path, "autoswitch.strategy", "consume-first")
         assert load_settings(tmp_path).strategy == "consume-first"
 
+    def test_s_1_deadline_is_a_valid_strategy(self, tmp_path: Path):
+        settings_path(tmp_path).write_text(
+            json.dumps({"autoswitch": {"strategy": "deadline"}})
+        )
+        assert load_settings(tmp_path).strategy == "deadline"
+
+    def test_s_1_set_strategy_deadline(self, tmp_path: Path):
+        set_setting(tmp_path, "autoswitch.strategy", "deadline")
+        assert load_settings(tmp_path).strategy == "deadline"
+
 
 class TestSaveSettings:
     def test_roundtrip(self, tmp_path: Path):
@@ -625,6 +635,10 @@ class TestMergedWithCli:
     def test_strategy_override(self):
         merged = merged_with_cli(AutoSwitchSettings(), _args(strategy="consume-first"))
         assert merged.strategy == "consume-first"
+
+    def test_s_1_strategy_override_deadline(self):
+        merged = merged_with_cli(AutoSwitchSettings(), _args(strategy="deadline"))
+        assert merged.strategy == "deadline"
 
 
 class TestAtomicWriteThroughSymlink:

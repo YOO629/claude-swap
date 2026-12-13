@@ -1939,6 +1939,20 @@ class TestAutoCommand:
         assert engine.settings.weekly_threshold == 97.0  # CLI wins
         assert engine.settings.threshold == 90.0         # settings.json kept
 
+    def test_s_2_deadline_strategy_flag_reaches_the_engine(self, temp_home):
+        self._run(["--once", "--strategy", "deadline"], temp_home)
+        engine = self.FakeEngine.instances[-1]
+        assert engine.settings.strategy == "deadline"
+
+    def test_s_2_deadline_strategy_forwards_weekly_threshold(self, temp_home):
+        self._run(
+            ["--once", "--strategy", "deadline", "--weekly-threshold", "95"],
+            temp_home,
+        )
+        engine = self.FakeEngine.instances[-1]
+        assert engine.settings.strategy == "deadline"
+        assert engine.settings.weekly_threshold == 95.0
+
     def test_threshold_flag_keeps_the_configured_weekly_line(self, temp_home):
         """Both lines come from the one settings object the engine holds —
         `--threshold 85` must not drop a configured weekly line (the anchor
@@ -1964,6 +1978,16 @@ class TestAutoCommand:
         out = capsys.readouterr().out
         assert "--weekly-threshold" in out
         assert "switch at 90% used" in out  # the epilog's % renders literally
+
+    def test_rv_15_strategy_help_renders_the_deadline_line(self, temp_home, capsys):
+        with patch("os.geteuid", return_value=1000, create=True), \
+             patch.object(sys, "argv", ["claude-swap", "auto", "--help"]):
+            with pytest.raises(SystemExit) as excinfo:
+                cli.main()
+        assert excinfo.value.code == 0
+        out = " ".join(capsys.readouterr().out.split())
+        assert "98% at threshold 90" in out
+        assert "option_strings" not in out
 
     def test_dry_run_forwarded(self, temp_home):
         self._run(["--once", "--dry-run"], temp_home)

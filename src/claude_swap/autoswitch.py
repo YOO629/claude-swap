@@ -50,7 +50,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import ClassVar
+from typing import ClassVar, Literal
 
 from claude_swap import oauth, poll_policy
 from claude_swap.exceptions import ClaudeSwitchError
@@ -593,6 +593,130 @@ def _binding_recovery_ts(
     return ts if ts is not None and ts > now else float("inf")
 
 
+# One full 5h window spends 20 points of the weekly window. Applies only to
+# accounts that report a 5h window; accounts without one have no 5h cap.
+WEEKLY_PCT_PER_FIVE_HOUR_WINDOW = 20.0
+FIVE_HOUR_WINDOW_S = 5 * 3600.0
+
+
+@dataclass(frozen=True)
+class DeadlinePlan:
+    """When an account must start burning to reach its weekly line by reset."""
+
+    reset_7d: float        # seven_day reset epoch (> now)
+    rem_7d: float          # weekly points left below the weekly line
+    must_start_by: float   # reset_7d - burn time
+    slack_s: float         # must_start_by - now
+    urgent: bool           # quota left and no slack: must start now
+    capped: bool           # reports a 5h window
+
+
+def _weekly_deadline_ceiling(threshold: float) -> float:
+    """Where `deadline` stops the weekly windows when no weekly line is set:
+    the threshold's 5h margin in weekly points (98% at threshold 90)."""
+    return 100.0 - (100.0 - threshold) * WEEKLY_PCT_PER_FIVE_HOUR_WINDOW / 100.0
+
+
+def _per_cycle_7d(threshold: float) -> float:
+    """Weekly points one 5h window yields when run to the threshold."""
+    return threshold / 100.0 * WEEKLY_PCT_PER_FIVE_HOUR_WINDOW
+
+
+def _urgency_margin_s(threshold: float) -> float:
+    """One poll movement step, as slack at the capped burn rate."""
+    return (
+        poll_policy.MOVEMENT_DELTA_PCT / _per_cycle_7d(threshold) * FIVE_HOUR_WINDOW_S
+    )
+
+
+def _weekly_line(settings: AutoSwitchSettings, threshold: float) -> float | None:
+    """The switch line of an account's weekly windows (7d and per-model): the
+    configured weekly threshold when set or under any other strategy, else
+    `deadline`'s ceiling derived from the account's own ``threshold``."""
+    if settings.weekly_threshold is not None or settings.strategy != "deadline":
+        return settings.weekly_threshold
+    return _weekly_deadline_ceiling(threshold)
+
+
+def _five_hour_room(value: dict | str | None, threshold: float) -> float:
+    """Points left under the 5h line, or ``inf`` with no 5h window: the room a
+    `deadline` move needs (an uncapped account needs none)."""
+    windows = oauth.relevant_windows(value if isinstance(value, dict) else None)
+    for label, pct, _ in windows:
+        if label == oauth.FIVE_HOUR_LABEL:
+            return threshold - pct
+    return float("inf")
+
+
+def _deadline_plan(
+    usage: dict | str | None, threshold: float, weekly_line: float, now: float
+) -> DeadlinePlan | None:
+    """The plan from mechanical limits only, or None when the weekly window or
+    its reset is unknown. Reads the same window view as
+    `_deadline_return_gate`, so both agree on what "capped" means."""
+    win = {
+        label: (pct, resets_at)
+        for label, pct, resets_at in oauth.relevant_windows(usage)
+    }
+    reset_7d = _seven_day_reset_ts(usage, now)
+    if "7d" not in win or reset_7d is None:
+        return None
+    rem_7d = max(0.0, weekly_line - win["7d"][0])
+    capped = oauth.FIVE_HOUR_LABEL in win
+    burn_s = 0.0
+    if capped and rem_7d > 0.0:
+        per_cycle = _per_cycle_7d(threshold)
+        pct_5h, resets_5h = win[oauth.FIVE_HOUR_LABEL]
+        avail_now = (
+            max(0.0, threshold - pct_5h) / 100.0 * WEEKLY_PCT_PER_FIVE_HOUR_WINDOW
+        )
+        if rem_7d <= avail_now:
+            burn_s = rem_7d / per_cycle * FIVE_HOUR_WINDOW_S
+        else:
+            # Finish this 5h window, wait for it to roll over (a full window
+            # when its reset is unknown), then burn the rest at the cap.
+            reset_5h = _parse_reset_ts(resets_5h)
+            wait_5h = (
+                reset_5h - now
+                if reset_5h is not None and reset_5h > now
+                else FIVE_HOUR_WINDOW_S
+            )
+            burn_s = wait_5h + (rem_7d - avail_now) / per_cycle * FIVE_HOUR_WINDOW_S
+    must_start_by = reset_7d - burn_s
+    slack_s = must_start_by - now
+    return DeadlinePlan(
+        reset_7d=reset_7d,
+        rem_7d=rem_7d,
+        must_start_by=must_start_by,
+        slack_s=slack_s,
+        urgent=rem_7d > 0.0 and slack_s <= 0.0,
+        capped=capped,
+    )
+
+
+def _deadline_return_gate(
+    row: dict | str | None,
+    threshold: float,
+    weekly_line: float | None,
+    models: Sequence[str],
+) -> Literal["release", "hold", "legacy"]:
+    """May `deadline` return to the account it left? "hold": a window is within
+    its noise margin of its line (3 points on 5h, 1 on weekly). "release": clear,
+    with a 5h window. "legacy": clear, no 5h window (nudge: general bar)."""
+    win = {label: pct for label, pct, _ in oauth.relevant_windows(row, models)}
+    clear = all(
+        pct <= window_line(label, threshold, weekly_line) - (
+            SPENT_HEADROOM_PCT
+            if label == oauth.FIVE_HOUR_LABEL
+            else poll_policy.MOVEMENT_DELTA_PCT
+        )
+        for label, pct in win.items()
+    )
+    if not clear:
+        return "hold"
+    return "release" if oauth.FIVE_HOUR_LABEL in win else "legacy"
+
+
 class ThresholdMap(dict):
     """Effective switch threshold per account number — total by construction.
 
@@ -764,9 +888,8 @@ class AutoSwitchEngine:
         # the one that decides when collection must already be tight. Taking
         # the minimum can only make collection earlier, never lazier — the
         # safe direction when accounts disagree about where their line is.
-        switcher.set_poll_policy_inputs(
-            self._min_effective_threshold(), settings.weekly_threshold, self._models
-        )
+        m = self._min_effective_threshold()
+        switcher.set_poll_policy_inputs(m, _weekly_line(settings, m), self._models)
         self.on_event = on_event
         self.dry_run = dry_run
         self.state_path = state_path or (switcher.backup_dir / STATE_FILENAME)
@@ -1078,10 +1201,9 @@ class AutoSwitchEngine:
         per-tick cost is one ``switchable_account_numbers()`` read, which
         ``_tick_inner`` already performs for candidate construction.
         """
+        m = self._min_effective_threshold(thresholds)
         self.switcher.set_poll_policy_inputs(
-            self._min_effective_threshold(thresholds),
-            self.settings.weekly_threshold,
-            self._models,
+            m, _weekly_line(self.settings, m), self._models
         )
 
     def _load_health_counters(self, state: dict, current: str) -> None:
@@ -1173,7 +1295,7 @@ class AutoSwitchEngine:
                     active=None,
                     headroom={},
                     threshold=settings.threshold,
-                    weekly_threshold=settings.weekly_threshold,
+                    weekly_threshold=_weekly_line(settings, settings.threshold),
                 )
             )
             if self.switcher.has_live_login():
@@ -1213,7 +1335,7 @@ class AutoSwitchEngine:
             current,
             quarantined,
             threshold=thresholds[current],
-            weekly_threshold=settings.weekly_threshold,
+            weekly_threshold=_weekly_line(settings, thresholds[current]),
         )
         self._emit(
             PollEvent(
@@ -1223,7 +1345,7 @@ class AutoSwitchEngine:
                 # render as "the threshold" must be the one the departure
                 # gate below actually used, or the UI contradicts the engine.
                 threshold=thresholds[current],
-                weekly_threshold=settings.weekly_threshold,
+                weekly_threshold=_weekly_line(settings, thresholds[current]),
                 fetch_errors={
                     num: entry.last_error
                     for num, entry in entries.items()
@@ -1294,7 +1416,7 @@ class AutoSwitchEngine:
             self._unhealthy_ticks = 0
             self._idle_hold_since = None
             if below:
-                if settings.strategy != "consume-first" and not priority_mode:
+                if settings.strategy not in ("consume-first", "deadline") and not priority_mode:
                     self._emit(
                         NoSwitchEvent(
                             reason="below-threshold",
@@ -1426,7 +1548,7 @@ class AutoSwitchEngine:
             self._emit(NoSwitchEvent(reason="no-candidates"))
             return TickOutcome.BLOCKED
 
-        consume_first = settings.strategy == "consume-first"
+        consume_first = settings.strategy in ("consume-first", "deadline")
 
         def _rank(**kw):
             """Rank with the no-return bar, and WITHOUT it if that empties AND
@@ -1524,8 +1646,21 @@ class AutoSwitchEngine:
                 thresholds=kw["thresholds"],
                 usage=kw["usage"],
             )
+            # A deadline hard bar (see `_no_return_account`) is never retried.
+            held = (
+                no_return is not None
+                and trigger == "consume-first"
+                and kw["settings"].strategy == "deadline"
+                and _deadline_return_gate(
+                    kw["usage"].get(no_return),
+                    kw["thresholds"][no_return],
+                    _weekly_line(kw["settings"], kw["thresholds"][no_return]),
+                    self._models,
+                )
+                == "hold"
+            )
             ranked = self._rank_candidates(no_return=no_return, **kw)
-            if no_return is not None and not ranked[0] and recovered:
+            if no_return is not None and not ranked[0] and recovered and not held:
                 unbarred = self._rank_candidates(no_return=None, **kw)
                 if unbarred[0]:
                     return unbarred
@@ -1659,7 +1794,7 @@ class AutoSwitchEngine:
                             reason="reset-unknown",
                             detail=(
                                 "active account's weekly reset time is "
-                                "unknown; consume-first is idle until it "
+                                f"unknown; {settings.strategy} is idle until it "
                                 "is reported"
                             ),
                         )
@@ -1668,11 +1803,21 @@ class AutoSwitchEngine:
                 # Covers both "everyone resets later" and "sooner ones have no
                 # room" — don't claim the active account resets first when the
                 # real story may be exhausted candidates.
+                detail = "no sooner-resetting account with room to spare"
+                if settings.strategy == "deadline":
+                    # Say why a weekly window past the threshold is not a move.
+                    weekly_line = _weekly_line(settings, thresholds[current])
+                    if weekly_line > thresholds[current] and any(
+                        label != oauth.FIVE_HOUR_LABEL and pct >= thresholds[current]
+                        for label, pct, _ in oauth.relevant_windows(
+                            usage.get(current), self._models
+                        )
+                    ):
+                        detail += (
+                            f"; deadline runs weekly windows to {pct_label(weekly_line)}%"
+                        )
                 self._emit(
-                    NoSwitchEvent(
-                        reason="already-consuming-soonest",
-                        detail="no sooner-resetting account with room to spare",
-                    )
+                    NoSwitchEvent(reason="already-consuming-soonest", detail=detail)
                 )
                 return TickOutcome.NO_ACTION
             # "All exhausted" (and its bounded reset-aware sleep) only when it's
@@ -1723,7 +1868,7 @@ class AutoSwitchEngine:
                 self._models,
                 decided_now,
                 threshold=thresholds[current],
-                weekly_threshold=settings.weekly_threshold,
+                weekly_threshold=_weekly_line(settings, thresholds[current]),
                 scale=settings.threshold,
             ),
         )
@@ -1910,6 +2055,28 @@ class AutoSwitchEngine:
         # account that is not in it bars nothing. The check was a no-op and
         # nothing killed it under mutation.
         barred = str(came_from)
+        # deadline: a nudge after a nudge departure bars nothing. A clear account may
+        # return (no 5h window: proactive only, else general bar). Noise near a stop
+        # bars here (`_rank` may retry); active-stale stays on the general bar.
+        left_trigger = state.get("leftTrigger")
+        if (
+            settings is not None
+            and settings.strategy == "deadline"
+            and left_trigger != "active-stale"
+        ):
+            nudge = trigger == "consume-first"
+            if nudge and left_trigger != "proactive":
+                return None
+            gate = _deadline_return_gate(
+                usage.get(barred),
+                thresholds[barred],
+                _weekly_line(settings, thresholds[barred]),
+                self._models,
+            )
+            if gate == "release" or (not nudge and gate == "legacy"):
+                return None
+            if gate == "hold":
+                return barred
         if not recovered:
             return barred        # the ratio below burns true on its own; see above
         left_headroom = headroom.get(barred)
@@ -2124,7 +2291,7 @@ class AutoSwitchEngine:
                 self._models,
                 now,
                 threshold=thresholds[barred],
-                weekly_threshold=settings.weekly_threshold,
+                weekly_threshold=_weekly_line(settings, thresholds[barred]),
                 scale=settings.threshold,
             )
             active_recovery_ts = _binding_recovery_ts(
@@ -2132,7 +2299,7 @@ class AutoSwitchEngine:
                 self._models,
                 now,
                 threshold=thresholds[current],
-                weekly_threshold=settings.weekly_threshold,
+                weekly_threshold=_weekly_line(settings, thresholds[current]),
                 scale=settings.threshold,
             )
             # The active's recovery must be a REAL measurement, not merely
@@ -2217,7 +2384,7 @@ class AutoSwitchEngine:
                 self._models,
                 now,
                 threshold=thresholds[barred],
-                weekly_threshold=settings.weekly_threshold,
+                weekly_threshold=_weekly_line(settings, thresholds[barred]),
                 scale=settings.threshold,
             )
             < was - RECOVERY_HYSTERESIS_S
@@ -2368,11 +2535,25 @@ class AutoSwitchEngine:
         # a proactive move picks the eligible account whose weekly window
         # resets soonest, since its unused weekly quota is lost first.
         weekly_first = settings.strategy == "weekly-first"
+        is_deadline = settings.strategy == "deadline"
+        active_plan = (
+            _deadline_plan(
+                usage.get(current),
+                thresholds[current],
+                _weekly_line(settings, thresholds[current]),
+                now,
+            )
+            if is_deadline
+            else None
+        )
         # consume-first ranks by soonest weekly reset; a proactive (below-
         # threshold) target must reset strictly sooner than where we are.
-        active_reset_ts = (
-            _seven_day_reset_ts(usage.get(current), now) if consume_first else None
-        )
+        if is_deadline:
+            active_reset_ts = active_plan.reset_7d if active_plan else None
+        else:
+            active_reset_ts = (
+                _seven_day_reset_ts(usage.get(current), now) if consume_first else None
+            )
         # One binding window per account under THIS snapshot's lines — the
         # consume-first phase-2 refetch hands in fresh `usage`, so nothing the
         # trigger computed is reused here.
@@ -2448,6 +2629,18 @@ class AutoSwitchEngine:
             # room bar.
             return (-h, _binding_recovery_ts(usage.get(num), self._models, now))
 
+        # Only a capped active counts as urgent inside the movement margin; an
+        # uncapped one has no 5h burn rate.
+        active_tier = (
+            0
+            if (
+                active_plan
+                and active_plan.capped
+                and active_plan.rem_7d > 0.0
+                and active_plan.slack_s < _urgency_margin_s(thresholds[current])
+            )
+            else 1
+        )
         qualifying: list[tuple[tuple, str]] = []
         any_known = False
         for num in oauth_candidates:
@@ -2475,6 +2668,16 @@ class AutoSwitchEngine:
                 if binding is not None
                 else (100.0 - h) >= thresholds[num]
             )
+            if is_deadline:
+                # A deadline move needs room on the 5h window only; escapes
+                # below read `room`, every window.
+                room_5h = _five_hour_room(usage.get(num), thresholds[num])
+                cand_plan = _deadline_plan(
+                    usage.get(num),
+                    thresholds[num],
+                    _weekly_line(settings, thresholds[num]),
+                    now,
+                )
             reset_ts = (
                 _seven_day_reset_ts(usage.get(num), now)
                 if consume_first or weekly_first
@@ -2499,6 +2702,24 @@ class AutoSwitchEngine:
                     # left consume-first users with no anti-flap guard at all.)
                     if not _all_above_margin_met(h, active_headroom or 0.0):
                         continue
+                elif is_deadline:
+                    # Must-start-now first, then a reset sooner by the anti-flap
+                    # margin, with the hysteresis margin of 5h room to land in.
+                    if trigger == "consume-first":
+                        if active_plan is None or cand_plan is None:
+                            continue
+                        cand_tier = 0 if cand_plan.urgent else 1
+                        if not (
+                            cand_tier < active_tier
+                            or (
+                                cand_tier == active_tier
+                                and reset_ts
+                                < active_plan.reset_7d - RECOVERY_HYSTERESIS_S
+                            )
+                        ):
+                            continue
+                        if room_5h < settings.hysteresis_pct:
+                            continue
                 elif consume_first:
                     # Purely proactive on reset ordering: below the threshold,
                     # only move to accounts whose weekly window resets sooner
@@ -2538,6 +2759,15 @@ class AutoSwitchEngine:
                 # (no lines passed), since its rollover is what gives the
                 # account room again.
                 key: tuple = most_room(num, h)
+            elif is_deadline and trigger in ("proactive", "consume-first"):
+                # Must-start-now first, then 5h room on a forced move, then
+                # soonest weekly reset; raw headroom breaks an exact reset tie.
+                key = (
+                    0 if cand_plan and cand_plan.urgent else 1,
+                    trigger == "proactive" and room_5h < settings.hysteresis_pct,
+                    reset_ts if reset_ts is not None else float("inf"),
+                    -h,
+                )
             elif consume_first or (weekly_first and trigger == "proactive"):
                 # Soonest weekly reset first (unknown resets sort last), most
                 # policy headroom breaks ties, then sequence order. weekly-first
@@ -2557,7 +2787,15 @@ class AutoSwitchEngine:
                 # by weekly reset alone escaped onto an account at Fable 94% of
                 # a 90 line while one at 1% / 3% was free (#305), and a target
                 # over a line is left again at the next cooldown.
-                if not consume_first:
+                if is_deadline:
+                    # consume-first's safety groups, most room first inside
+                    # each rather than the soonest reset.
+                    key = (
+                        0 if (not over and room >= settings.hysteresis_pct) else 1,
+                        over,
+                        *most_room(num, h),
+                    )
+                elif not consume_first:
                     # best's key is already headroom; a room bar on top would
                     # let a tenth of a point of room outrank points of headroom.
                     key = (over, *key)
@@ -2697,7 +2935,7 @@ class AutoSwitchEngine:
         # weekly value, so it cannot mean "not passed".
         if threshold is None:
             threshold = self.settings.threshold
-            weekly_threshold = self.settings.weekly_threshold
+            weekly_threshold = _weekly_line(self.settings, threshold)
         # Any window of the active within the margin of ITS OWN line: a 5h
         # window closing on its line under a flat, higher weekly window is a
         # switch that is near, whatever the binding max says. With one line
@@ -2847,7 +3085,7 @@ class AutoSwitchEngine:
                 value if isinstance(value, dict) else None, self._models
             ),
             line,
-            settings.weekly_threshold,
+            _weekly_line(settings, line),
             scale=settings.threshold,
         )
 
@@ -2862,7 +3100,7 @@ class AutoSwitchEngine:
                 value if isinstance(value, dict) else None, self._models
             ),
             line,
-            settings.weekly_threshold,
+            _weekly_line(settings, line),
         )
 
     def _in_cooldown(self, state: dict) -> bool:
@@ -2975,10 +3213,9 @@ class AutoSwitchEngine:
         self.settings = replace(self.settings, threshold=threshold)
         # Recomputed, not passed through: a per-account override may still be
         # lower than the new session global, and cadence follows the minimum.
+        m = self._min_effective_threshold()
         self.switcher.set_poll_policy_inputs(
-            self._min_effective_threshold(),
-            self.settings.weekly_threshold,
-            self._models,
+            m, _weekly_line(self.settings, m), self._models
         )
 
     def _next_delay(self, outcome: TickOutcome) -> float:

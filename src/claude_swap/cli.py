@@ -1364,8 +1364,13 @@ Defaults live in settings.json in the backup root; flags override them.
             "'weekly-first' (switch at the threshold like best, onto the "
             "account whose weekly window resets soonest), "
             "'consume-first' (proactively use the account whose weekly window "
-            "resets soonest), or 'priority-consume-first' (highest account "
-            "priority, then soonest weekly reset; only targets below all switch lines)"
+            "resets soonest), 'priority-consume-first' (highest account "
+            "priority, then soonest weekly reset; only targets below all switch lines), "
+            "or 'deadline' (accounts that must start now to finish their weekly "
+            "quota under the 5h cap go first, then soonest weekly reset; the weekly "
+            "line is --weekly-threshold, else 98%% at threshold 90 per account; "
+            "emergencies go to the account with the most room left, with 1.6.0's "
+            "near-limit safety)"
         ),
     )
     parser.add_argument(
