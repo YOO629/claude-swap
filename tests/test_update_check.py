@@ -46,6 +46,17 @@ def _write_cache(path, version, timestamp=None):
     }))
 
 
+@pytest.fixture(autouse=True)
+def _no_build_on_disk(monkeypatch):
+    """Read no installed build after an upgrade, so no test restarts a service.
+
+    A successful upgrade on macOS or Linux asks a fresh interpreter for the
+    installed build and restarts a running menu bar or tray when it changed.
+    A test that checks that restart sets its own ``_installed_identity_on_disk``.
+    """
+    monkeypatch.setattr("claude_swap.update_check._installed_identity_on_disk", lambda: None)
+
+
 class TestCheckForUpdate:
     @patch("claude_swap.update_check.urllib.request.urlopen")
     def test_newer_version_available(self, mock_urlopen, tmp_path, monkeypatch):
@@ -928,6 +939,73 @@ class TestUpgradeRestartsARunningMenuBar:
 
         mock_run.return_value = MagicMock(returncode=0)
         calls = self._launchd(monkeypatch, 4242)
+        monkeypatch.setattr(update_check, "install_identity", lambda: _OLD_BUILD)
+        monkeypatch.setattr(update_check, "_installed_identity_on_disk", lambda: _NEW_BUILD)
+        with patch("claude_swap.update_check._installed_version_on_disk", return_value="0.28.0"):
+            assert run_self_upgrade("0.27.2") == 0
+        assert calls == [{"restart": True}]
+        out = capsys.readouterr().out
+        assert "claude-swap upgraded: 0.27.2 -> 0.28.0" in out
+        assert "Menu bar restarted" in out
+
+
+@patch("claude_swap.update_check.sys.platform", "linux")
+class TestUpgradeRestartsARunningLinuxTray:
+    """On Linux the restart goes through the tray's systemd unit, never launchd."""
+
+    def _systemd(self, monkeypatch, pid):
+        calls = []
+        monkeypatch.setattr("claude_swap.linux_service.service_pid", lambda: pid)
+        monkeypatch.setattr(
+            "claude_swap.linux_service.kickstart", lambda **k: calls.append(k)
+        )
+
+        def no_launchd(*a, **k):
+            pytest.fail("launch_agent reached on Linux")
+
+        monkeypatch.setattr("claude_swap.launch_agent.service_pid", no_launchd)
+        monkeypatch.setattr("claude_swap.launch_agent.kickstart", no_launchd)
+        return calls
+
+    def test_restarts_a_running_tray_when_the_build_changed(self, monkeypatch, capsys):
+        from claude_swap import update_check
+
+        calls = self._systemd(monkeypatch, 4242)
+        monkeypatch.setattr(update_check, "_installed_identity_on_disk", lambda: _NEW_BUILD)
+        update_check._restart_menubar_if_rebuilt(_OLD_BUILD)
+        assert calls == [{"restart": True}]
+        assert "Menu bar restarted onto 0.28.0 (was pid 4242)" in capsys.readouterr().out
+
+    def test_leaves_a_quit_tray_quit(self, monkeypatch):
+        from claude_swap import update_check
+
+        calls = self._systemd(monkeypatch, None)
+        monkeypatch.setattr(update_check, "_installed_identity_on_disk", lambda: _NEW_BUILD)
+        update_check._restart_menubar_if_rebuilt(_OLD_BUILD)
+        assert calls == []
+
+    def test_a_failed_restart_is_a_warning_not_a_failed_upgrade(self, monkeypatch, capsys):
+        from claude_swap import update_check
+        from claude_swap.exceptions import ClaudeSwitchError
+
+        self._systemd(monkeypatch, 4242)
+
+        def boom(**k):
+            raise ClaudeSwitchError("systemctl --user restart cswap-menubar.service failed (exit 1)")
+
+        monkeypatch.setattr("claude_swap.linux_service.kickstart", boom)
+        monkeypatch.setattr(update_check, "_installed_identity_on_disk", lambda: _NEW_BUILD)
+        update_check._restart_menubar_if_rebuilt(_OLD_BUILD)
+        captured = capsys.readouterr()
+        assert "not restarted" in captured.out + captured.err
+
+    @patch("claude_swap.update_check.subprocess.run")
+    @patch("claude_swap.update_check._detect_install_method", return_value="uv")
+    def test_run_self_upgrade_wires_the_restart_in(self, mock_detect, mock_run, monkeypatch, capsys):
+        from claude_swap import update_check
+
+        mock_run.return_value = MagicMock(returncode=0)
+        calls = self._systemd(monkeypatch, 4242)
         monkeypatch.setattr(update_check, "install_identity", lambda: _OLD_BUILD)
         monkeypatch.setattr(update_check, "_installed_identity_on_disk", lambda: _NEW_BUILD)
         with patch("claude_swap.update_check._installed_version_on_disk", return_value="0.28.0"):

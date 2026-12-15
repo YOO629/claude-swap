@@ -700,14 +700,15 @@ class TestCLI:
         out = capsys.readouterr().out
         assert "running" in out and "4242" in out
 
-    def test_menubar_service_flags_still_refuse_off_macos(self, monkeypatch):
+    def test_menubar_service_flags_still_refuse_off_macos(self, monkeypatch, capsys):
         self._service_harness(monkeypatch, ["cswap", "menubar", "--install-service"])
-        monkeypatch.setattr(sys, "platform", "linux")
+        monkeypatch.setattr(sys, "platform", "win32")
 
         with pytest.raises(SystemExit) as exc:
             cli.main()
 
         assert exc.value.code == 1
+        assert "only available on macOS and Linux" in capsys.readouterr().err
 
     def test_service_flags_are_rejected_outside_menubar(self, monkeypatch, capsys):
         # `--full` already guards this way; without a matching check
@@ -1086,7 +1087,12 @@ class TestCLI:
         assert "removed /tmp/p.plist" in out
         assert "removed /Applications/claude-swap Menubar.app" in out
 
-    def _purge_harness(self, monkeypatch, platform):
+    def _purge_harness(self, monkeypatch, platform, linux_result=None):
+        """Drive `cswap purge` with both service backends recorded.
+
+        ``linux_result`` is what ``linux_service.uninstall`` returns, or raises
+        when it is an exception; it defaults to "no unit was installed".
+        """
         calls = {}
 
         class _FakeSwitcher:
@@ -1116,7 +1122,14 @@ class TestCLI:
         monkeypatch.setattr(sys, "argv", ["cswap", "purge"])
         monkeypatch.setattr(sys, "platform", platform)
         monkeypatch.setattr(cli.os, "geteuid", lambda: 1000, raising=False)
+        def fake_linux_uninstall():
+            calls["linux_uninstall"] = True
+            if isinstance(linux_result, BaseException):
+                raise linux_result
+            return linux_result or {"removed": False}
+
         monkeypatch.setattr("claude_swap.launch_agent.uninstall", fake_uninstall)
+        monkeypatch.setattr("claude_swap.linux_service.uninstall", fake_linux_uninstall)
         monkeypatch.setattr("claude_swap.update_check.check_for_update", lambda *a, **k: None)
         return calls
 
@@ -1144,6 +1157,57 @@ class TestCLI:
 
         assert calls["purged"] is True
         assert "uninstall" not in calls
+
+    def test_purge_removes_the_tray_unit_on_linux(self, monkeypatch, capsys):
+        # The tray's systemd unit lives outside the data directory too.
+        calls = self._purge_harness(monkeypatch, "linux", {"removed": True})
+
+        try:
+            cli.main()
+        except SystemExit as exc:
+            assert exc.code in (0, None)
+
+        assert calls["purged"] is True
+        assert calls["linux_uninstall"] is True
+        assert "uninstall" not in calls
+        assert "Removed the tray icon service (cswap-menubar.service)." in capsys.readouterr().out
+
+    def test_purge_on_linux_is_quiet_when_no_unit_was_installed(self, monkeypatch, capsys):
+        calls = self._purge_harness(monkeypatch, "linux", {"removed": False})
+
+        try:
+            cli.main()
+        except SystemExit as exc:
+            assert exc.code in (0, None)
+
+        assert calls["linux_uninstall"] is True
+        captured = capsys.readouterr()
+        assert "tray icon" not in (captured.out + captured.err).lower()
+
+    def test_purge_on_linux_warns_when_the_unit_cannot_be_removed(self, monkeypatch, capsys):
+        from claude_swap.exceptions import ClaudeSwitchError
+
+        calls = self._purge_harness(monkeypatch, "linux", ClaudeSwitchError("no manager"))
+
+        try:
+            cli.main()
+        except SystemExit as exc:
+            assert exc.code in (0, None)
+
+        assert calls["purged"] is True
+        assert "Tray icon service not removed: no manager" in capsys.readouterr().err
+
+    def test_purge_on_windows_touches_neither_service(self, monkeypatch):
+        calls = self._purge_harness(monkeypatch, "win32")
+
+        try:
+            cli.main()
+        except SystemExit as exc:
+            assert exc.code in (0, None)
+
+        assert calls["purged"] is True
+        assert "uninstall" not in calls
+        assert "linux_uninstall" not in calls
 
     def test_install_service_says_when_the_profile_moved(self, monkeypatch, capsys):
         self._service_harness(monkeypatch, ["cswap", "menubar", "--install-service"])
@@ -1188,6 +1252,287 @@ class TestCLI:
             cli.main()
 
         assert "starts at login: yes" in capsys.readouterr().out
+
+
+class TestLinuxMenubar:
+    """`cswap menubar` on Linux: the tray icon, kept running by a systemd user unit."""
+
+    UNIT = "/tmp/units/cswap-menubar.service"
+
+    def _harness(self, monkeypatch, tmp_path, argv, *, extra=True):
+        """Drive `cswap menubar` as Linux with every service backend recorded.
+
+        ``linux_service`` and ``linux_tray.run`` answer with canned results, and
+        every function of ``launch_agent`` only records its name, so a test can
+        assert that the Linux path never reaches launchd. ``extra`` says whether
+        the optional D-Bus package counts as installed.
+        """
+        import importlib.util
+        import inspect
+
+        from claude_swap import launch_agent
+
+        seen = {"launch_agent": [], "linux_service": [], "tray_ran": [], "find_spec": []}
+
+        class _FakeSwitcher:
+            def __init__(self, *a, **k):
+                pass
+
+            def _is_running_in_container(self):
+                return False
+
+        for name, fn in inspect.getmembers(launch_agent, inspect.isfunction):
+            if fn.__module__ == launch_agent.__name__:
+                monkeypatch.setattr(
+                    launch_agent, name, lambda *a, _name=name, **k: seen["launch_agent"].append(_name)
+                )
+
+        def _record(name, payload):
+            def _call(*a, **k):
+                seen["linux_service"].append((name, k))
+                return payload
+
+            return _call
+
+        for name, payload in {
+            "ensure": {"action": "first-setup", "pid": 4242, "unit": self.UNIT, "stale_build": False},
+            "install": {"unit": self.UNIT, "pid": 4242},
+            "uninstall": {"removed": True},
+            "status": {
+                "configured": True,
+                "active_state": "active",
+                "pid": 4242,
+                "start_at_login": True,
+            },
+        }.items():
+            monkeypatch.setattr(f"claude_swap.linux_service.{name}", _record(name, payload))
+
+        def fake_tray(switcher):
+            seen["tray_ran"].append(switcher)
+            return 0
+
+        real_find_spec = importlib.util.find_spec
+
+        def fake_find_spec(name, *a, **k):
+            if name in ("dbus_fast", "rumps"):
+                seen["find_spec"].append(name)
+                return object() if extra else None
+            return real_find_spec(name, *a, **k)
+
+        monkeypatch.setattr(cli, "ClaudeAccountSwitcher", _FakeSwitcher)
+        monkeypatch.setattr(sys, "argv", argv)
+        monkeypatch.setattr(sys, "platform", "linux")
+        monkeypatch.setattr(cli.os, "geteuid", lambda: 1000, raising=False)
+        monkeypatch.setattr("claude_swap.linux_tray.run", fake_tray)
+        monkeypatch.setattr(importlib.util, "find_spec", fake_find_spec)
+        monkeypatch.setattr("claude_swap.update_check._detect_install_method", lambda: "uv")
+        monkeypatch.setattr("claude_swap.paths.get_backup_root", lambda: tmp_path)
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+        return seen
+
+    def _run(self, expected_code=0):
+        with pytest.raises(SystemExit) as exc:
+            cli.main()
+        assert exc.value.code == expected_code
+
+    def test_t40_plain_menubar_ensures_the_unit_and_says_what_it_arranged(
+        self, monkeypatch, tmp_path, capsys
+    ):
+        seen = self._harness(monkeypatch, tmp_path, ["cswap", "menubar"])
+
+        self._run()
+
+        assert seen["linux_service"] == [("ensure", {"restart": False})]
+        assert seen["find_spec"] == ["dbus_fast"]
+        assert seen["tray_ran"] == []
+        assert seen["launch_agent"] == []
+        captured = capsys.readouterr()
+        assert "Tray icon started (pid 4242)." in captured.out
+        assert "starts at login" in captured.out
+        assert f"unit: {self.UNIT}" in captured.out
+        assert "logs: journalctl --user -u cswap-menubar" in captured.out
+        assert "auto-switch: off" in captured.err
+
+    @pytest.mark.parametrize(
+        ("result", "line"),
+        [
+            ({"action": "already-running", "stale_build": False}, "Tray icon is already running (pid 4242)."),
+            ({"action": "started", "stale_build": False}, "Tray icon started (pid 4242)."),
+            (
+                {"action": "restarted", "stale_build": True},
+                "Tray icon restarted (pid 4242) so the service runs the current build.",
+            ),
+        ],
+    )
+    def test_t40_plain_menubar_reports_each_outcome(
+        self, monkeypatch, tmp_path, capsys, result, line
+    ):
+        seen = self._harness(monkeypatch, tmp_path, ["cswap", "menubar"])
+        monkeypatch.setattr(
+            "claude_swap.linux_service.ensure",
+            lambda **k: {"pid": 4242, "unit": self.UNIT, **result},
+        )
+
+        self._run()
+
+        out = capsys.readouterr().out
+        assert line in out
+        assert "unit:" not in out  # only first setup says where the unit lives
+        assert seen["launch_agent"] == []
+
+    def test_t41_auto_switch_is_saved_before_the_restart_that_applies_it(
+        self, monkeypatch, tmp_path, capsys
+    ):
+        # The tray reads the toggle once at start, so the write lands first.
+        path = tmp_path / "menubar_settings.json"
+        seen = self._harness(monkeypatch, tmp_path, ["cswap", "menubar", "--auto-switch"])
+        at_ensure = {}
+
+        def fake_ensure(*, restart=False):
+            at_ensure["enabled"] = json.loads(path.read_text())["auto_switch_enabled"]
+            at_ensure["restart"] = restart
+            return {"action": "restarted", "pid": 4243, "unit": self.UNIT, "stale_build": False}
+
+        monkeypatch.setattr("claude_swap.linux_service.ensure", fake_ensure)
+
+        self._run()
+
+        assert at_ensure == {"enabled": True, "restart": True}
+        out = capsys.readouterr().out
+        assert "Tray icon restarted (pid 4243) to apply the auto-switch setting." in out
+        assert "auto-switch: on" in out
+        assert seen["launch_agent"] == []
+
+    def test_t41_a_failed_start_puts_the_toggle_back(self, monkeypatch, tmp_path):
+        from claude_swap.exceptions import ClaudeSwitchError
+
+        path = tmp_path / "menubar_settings.json"
+        self._harness(monkeypatch, tmp_path, ["cswap", "menubar", "--auto-switch"])
+
+        def failing_ensure(**k):
+            raise ClaudeSwitchError("No systemd user manager answers")
+
+        monkeypatch.setattr("claude_swap.linux_service.ensure", failing_ensure)
+
+        self._run(expected_code=1)
+
+        assert json.loads(path.read_text())["auto_switch_enabled"] is False
+
+    def test_t42_foreground_runs_the_tray_in_this_process(self, monkeypatch, tmp_path):
+        # systemd's unit runs this; the tray's exit code is the command's, so a
+        # lost bus (exit 1) gets the restart Restart=on-failure promises.
+        seen = self._harness(monkeypatch, tmp_path, ["cswap", "menubar", "--foreground"])
+        monkeypatch.setattr(
+            "claude_swap.linux_tray.run",
+            lambda switcher: seen["tray_ran"].append(switcher) or 1,
+        )
+
+        self._run(expected_code=1)
+
+        assert len(seen["tray_ran"]) == 1
+        assert type(seen["tray_ran"][0]).__name__ == "_FakeSwitcher"
+        assert seen["linux_service"] == []
+        assert seen["launch_agent"] == []
+
+    def test_t43_service_status_reports_the_unit(self, monkeypatch, tmp_path, capsys):
+        seen = self._harness(monkeypatch, tmp_path, ["cswap", "menubar", "--service-status"])
+
+        self._run()
+
+        assert seen["linux_service"] == [("status", {})]
+        assert seen["launch_agent"] == []
+        captured = capsys.readouterr()
+        unit = tmp_path / "config" / "systemd" / "user" / "cswap-menubar.service"
+        assert "Tray icon service: active (pid 4242)" in captured.out
+        assert "starts at login: yes" in captured.out
+        assert f"unit: {unit}" in captured.out
+        assert "logs: journalctl --user -u cswap-menubar" in captured.out
+        assert "auto-switch: off" in captured.err
+
+    def test_t43_service_status_without_a_unit(self, monkeypatch, tmp_path, capsys):
+        self._harness(monkeypatch, tmp_path, ["cswap", "menubar", "--service-status"])
+        monkeypatch.setattr(
+            "claude_swap.linux_service.status",
+            lambda: {"configured": False, "active_state": "inactive", "pid": None, "start_at_login": False},
+        )
+
+        self._run()
+
+        out = capsys.readouterr().out
+        assert "Tray icon service is not installed." in out
+        assert "Start it with: cswap menubar" in out
+
+    def test_t43_uninstall_service_removes_the_unit(self, monkeypatch, tmp_path, capsys):
+        seen = self._harness(monkeypatch, tmp_path, ["cswap", "menubar", "--uninstall-service"])
+
+        self._run()
+
+        assert seen["linux_service"] == [("uninstall", {})]
+        assert seen["launch_agent"] == []
+        out = capsys.readouterr().out
+        unit = tmp_path / "config" / "systemd" / "user" / "cswap-menubar.service"
+        assert "Tray icon service removed." in out
+        assert f"removed {unit}" in out
+
+    def test_t43_uninstall_service_without_a_unit(self, monkeypatch, tmp_path, capsys):
+        self._harness(monkeypatch, tmp_path, ["cswap", "menubar", "--uninstall-service"])
+        monkeypatch.setattr("claude_swap.linux_service.uninstall", lambda: {"removed": False})
+
+        self._run()
+
+        assert "Tray icon service was not installed." in capsys.readouterr().out
+
+    def test_t43_install_service_writes_and_restarts_the_unit(self, monkeypatch, tmp_path, capsys):
+        seen = self._harness(monkeypatch, tmp_path, ["cswap", "menubar", "--install-service"])
+
+        self._run()
+
+        assert seen["linux_service"] == [("install", {})]
+        assert seen["launch_agent"] == []
+        captured = capsys.readouterr()
+        assert "Tray icon service installed (cswap-menubar.service)." in captured.out
+        assert f"unit: {self.UNIT}" in captured.out
+        assert "logs: journalctl --user -u cswap-menubar" in captured.out
+        assert "auto-switch: off" in captured.err
+
+    @pytest.mark.parametrize(
+        "argv", [["cswap", "menubar"], ["cswap", "menubar", "--install-service"]]
+    )
+    def test_t44_no_unit_is_written_without_the_extra(
+        self, monkeypatch, tmp_path, capsys, argv
+    ):
+        # A unit whose tray dies on the missing import would restart-loop.
+        seen = self._harness(monkeypatch, tmp_path, argv, extra=False)
+
+        self._run(expected_code=1)
+
+        assert seen["find_spec"] == ["dbus_fast"]
+        assert seen["linux_service"] == []
+        assert seen["launch_agent"] == []
+        assert "needs the 'menubar' extra" in capsys.readouterr().err
+
+    @pytest.mark.parametrize(
+        ("flag", "call"), [("--uninstall-service", "uninstall"), ("--service-status", "status")]
+    )
+    def test_t44_uninstall_and_status_work_without_the_extra(
+        self, monkeypatch, tmp_path, flag, call
+    ):
+        seen = self._harness(monkeypatch, tmp_path, ["cswap", "menubar", flag], extra=False)
+
+        self._run()
+
+        assert [name for name, _ in seen["linux_service"]] == [call]
+        assert seen["launch_agent"] == []
+
+    @pytest.mark.parametrize(("platform", "module"), [("darwin", "rumps"), ("linux", "dbus_fast")])
+    def test_t44_the_extra_check_asks_for_this_platforms_package(
+        self, monkeypatch, tmp_path, platform, module
+    ):
+        seen = self._harness(monkeypatch, tmp_path, ["cswap", "menubar"], extra=False)
+        monkeypatch.setattr(sys, "platform", platform)
+
+        assert "needs the 'menubar' extra" in cli._menubar_extra_missing()
+        assert seen["find_spec"] == [module]
 
 
 class TestUpdateCheckSetting:

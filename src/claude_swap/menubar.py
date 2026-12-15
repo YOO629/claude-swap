@@ -290,6 +290,7 @@ def health_label(
     engine_running: bool,
     usage_age: float | None,
     refresh_interval: int,
+    idle: bool = False,
 ) -> tuple[str, bool]:
     """The menu's first row: ``(label, attention)``.
 
@@ -300,9 +301,13 @@ def health_label(
     reading (:func:`active_usage_age`); ``attention`` is True for the state
     that needs a click, so the caller can wire a restart to the row and flag
     the title.
+
+    ``idle``: no Claude Code session is open, so a gated host keeps its engine stopped.
     """
     if not auto_enabled:
         status, attention = "Auto-switch off", False
+    elif idle:
+        status, attention = "Auto-switch idle, no Claude session open", False
     elif engine_running:
         status, attention = "Auto-switch running", False
     else:

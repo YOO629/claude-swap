@@ -1,4 +1,4 @@
-# Menu bar app (macOS): how it runs
+# Menu bar app (macOS) and tray icon (Linux): how they run
 
 Reference for `cswap menubar`. Installing it and everyday use are in the [README](../README.md#menu-bar-macos).
 
@@ -38,3 +38,14 @@ The service follows the `CLAUDE_CONFIG_DIR`, `CLAUDE_SECURESTORAGE_CONFIG_DIR` a
 ## Login Items & Extensions
 
 If you switched it off under System Settings → General → Login Items & Extensions → Allow in the Background, `cswap menubar` still starts it when you ask, but says that macOS will not start it at login until you turn that back on.
+
+## Linux
+
+On Linux, `cswap menubar` puts a tray icon with a text label in the top bar. It needs a StatusNotifierItem host, such as Ubuntu's AppIndicator extension, and the `menubar` extra, which brings `dbus-fast` instead of rumps.
+
+- **Service.** The systemd user unit `cswap-menubar.service` runs it under `graphical-session.target`, so it starts with your desktop login. *Quit* stops it until the next login, and a crash restarts it. The service flags above work the same way.
+- **Auto-switch** runs only while a Claude Code session is open, or while a session record cannot be read. Otherwise the label starts with `idle`, the icon shows pause, and usage is read from the local store only.
+- **Menu.** The same as on macOS, without *Remove account* and *From setup-token*; use `cswap remove` and `cswap add --token` for those. *Sign in to another account…* opens your default terminal through `xdg-terminal-exec`.
+- **First run.** Run the first `cswap menubar` from a plain terminal, not from a Claude Code shell: the unit keeps the proxy variables of the shell that set it up.
+- **Purge and upgrade.** `cswap purge` removes the unit, and `cswap upgrade` restarts a running tray onto the new build.
+- **Logs** are in `journalctl --user -u cswap-menubar` and `claude-swap.log`.

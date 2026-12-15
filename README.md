@@ -296,7 +296,7 @@ If several machines share your home directory, run cswap on only one of them at 
 <details>
 <summary>Optional macOS menu bar app — usage at a glance, click to switch</summary>
 
-Needs the `menubar` extra (macOS only):
+Needs the `menubar` extra (on Linux it brings a tray icon instead; see [docs/menubar.md](docs/menubar.md#linux)):
 
 ```bash
 uv tool install 'claude-swap[menubar]'   # or: pipx install 'claude-swap[menubar]'

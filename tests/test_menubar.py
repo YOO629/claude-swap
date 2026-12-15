@@ -994,6 +994,19 @@ def test_health_label_stale_threshold_has_a_floor():
     assert "stale" not in label
 
 
+def test_health_label_idle_when_no_session_is_open():
+    # A gated host keeps its engine stopped with no Claude Code session open.
+    label, attention = menubar.health_label(
+        auto_enabled=True, engine_running=False, usage_age=90, refresh_interval=60, idle=True
+    )
+    assert label == "Auto-switch idle, no Claude session open · usage read 1m ago"
+    assert attention is False
+    label, _ = menubar.health_label(
+        auto_enabled=False, engine_running=False, usage_age=90, refresh_interval=60, idle=True
+    )
+    assert label.startswith("Auto-switch off")
+
+
 def _row(num, is_active, fetched_at):
     return (num, f"a{num}@x.com", is_active, {}, {}, None, False, fetched_at)
 

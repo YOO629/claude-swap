@@ -28,7 +28,7 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
-menubar = ["rumps>=0.4.0"]
+menubar = ["rumps>=0.4.0; sys_platform == 'darwin'", "dbus-fast>=5.2.0; sys_platform == 'linux'"]
 
 [project.urls]
 Homepage = "https://github.com/realiti4/claude-swap"
@@ -53,7 +53,7 @@ packages = ["src/claude_swap"]
 # no longer reads, so nothing is grouped and nothing fails: the real-Keychain
 # tests spread over the workers and race. Measured with both versions;
 # tests/test_real_keychain_grouping.py fails on that pair.
-dev = ["pytest>=8.0,<9.2", "pytest-asyncio>=0.24", "pytest-xdist>=3.5"]
+dev = ["pytest>=8.0,<9.2", "pytest-asyncio>=0.24", "pytest-xdist>=3.5", "dbus-fast>=5.2.0; sys_platform == 'linux'"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

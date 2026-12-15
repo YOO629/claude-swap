@@ -394,28 +394,30 @@ def _installed_identity_on_disk() -> dict | None:
 
 
 def _restart_menubar_if_rebuilt(before: dict) -> None:
-    """Restart a RUNNING menu bar service when the upgrade changed the build.
+    """Restart a RUNNING menu bar or tray service when the upgrade changed the build.
 
-    launchd keeps the old process until something restarts it; until now the
-    README asked for a manual kickstart. Only a running service is touched — a
-    quit one stays quit, which is the user's choice to keep. "Changed" compares
-    version and commit, so a git install that keeps its version string counts.
-    Other upgrade routes (``uv tool upgrade`` by hand) are covered by the next
-    plain ``cswap menubar``, which compares the worker's build stamp.
+    The service manager (launchd on macOS, the systemd user unit on Linux)
+    keeps the old process until something restarts it. Only a running service
+    is touched — a quit one stays quit, which is the user's choice to keep.
+    "Changed" compares version and commit, so a git install that keeps its
+    version string counts. Other upgrade routes (``uv tool upgrade`` by hand)
+    are covered by the next plain ``cswap menubar``, which compares the
+    worker's build stamp.
     """
     from claude_swap.printer import warning
 
     after = _installed_identity_on_disk()
     if after is None or after == before:
         return
-    from claude_swap import launch_agent
+    from claude_swap import launch_agent, linux_service
     from claude_swap.exceptions import ClaudeSwitchError
 
+    service = launch_agent if sys.platform == "darwin" else linux_service
     try:
-        pid = launch_agent.service_pid()
+        pid = service.service_pid()
         if pid is None:
             return
-        launch_agent.kickstart(restart=True)
+        service.kickstart(restart=True)
     except (ClaudeSwitchError, OSError) as exc:
         # The upgrade itself succeeded; only the restart did not.
         warning(f"Menu bar not restarted onto the new build: {exc}")
@@ -497,7 +499,7 @@ def run_self_upgrade(current_version: str | None = None) -> int:
     elif before and after:
         print(f"claude-swap is still at {after}.")
 
-    if sys.platform == "darwin":
+    if sys.platform in ("darwin", "linux"):
         _restart_menubar_if_rebuilt(before_identity)
 
     if method == "uv":

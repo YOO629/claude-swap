@@ -1785,13 +1785,13 @@ def _print_menubar_auto_switch(*, suggest_flag: bool) -> None:
 def _menubar_extra_missing() -> str | None:
     """Why the menu bar cannot run here: the optional extra is not installed.
 
-    Checked before anything touches launchd. A worker that exits on ``import
-    rumps`` would give launchd a service that crash-loops at every login, which
+    Checked before anything touches launchd. A worker that exits on the missing
+    import would give launchd a service that crash-loops at every login, which
     is strictly worse than the import error a foreground run shows.
     """
     import importlib.util
 
-    if importlib.util.find_spec("rumps") is not None:
+    if importlib.util.find_spec("rumps" if sys.platform == "darwin" else "dbus_fast") is not None:
         return None
     from claude_swap.update_check import _detect_install_method
 
@@ -2005,6 +2005,95 @@ def _menubar_service(args) -> int:
     return 0
 
 
+def _linux_menubar(args, switcher) -> int:
+    """Handle ``cswap menubar`` on Linux: the tray icon under a systemd user unit.
+
+    The same flags as on macOS, backed by ``linux_service``. The unit runs
+    ``--foreground``, which draws the icon in this process. Uninstall and status
+    need no extra, so a box without D-Bus support can still clean up.
+    """
+    from claude_swap import linux_service
+
+    logs = "  logs: journalctl --user -u cswap-menubar"
+    if args.uninstall_service:
+        path = linux_service.unit_path()
+        if linux_service.uninstall()["removed"]:
+            print("Tray icon service removed.")
+            print(dimmed(f"  removed {path}"))
+        else:
+            print("Tray icon service was not installed.")
+        return 0
+
+    if args.service_status:
+        result = linux_service.status()
+        if not result["configured"]:
+            print("Tray icon service is not installed.")
+            print(dimmed("Start it with: cswap menubar"))
+            return 0
+        pid = f" (pid {result['pid']})" if result["pid"] else ""
+        print(f"Tray icon service: {result['active_state']}{pid}")
+        print(f"  starts at login: {'yes' if result['start_at_login'] else 'no'}")
+        print(f"  unit: {linux_service.unit_path()}")
+        print(logs)
+        _print_menubar_auto_switch(suggest_flag=False)
+        return 0
+
+    if args.foreground:
+        from claude_swap.linux_tray import run
+
+        return run(switcher)
+
+    missing = _menubar_extra_missing()
+    if missing:
+        error(missing)
+        return 1
+    # Before the (re)start: the tray reads its toggle once at launch.
+    previous = None
+    if args.auto_switch is not None:
+        previous = _set_menubar_auto_switch(args.auto_switch)
+    toggled = previous is not None and previous != args.auto_switch
+    try:
+        if args.install_service:
+            result = linux_service.install()
+        else:
+            result = linux_service.ensure(restart=toggled)
+    except BaseException:
+        # Don't leave the toggle changed with no service behind it.
+        if toggled:
+            _set_menubar_auto_switch(previous)
+        raise
+
+    pid = f" (pid {result['pid']})" if result["pid"] else ""
+    if args.install_service:
+        print(f"Tray icon service installed ({linux_service.UNIT}).")
+        print(f"  unit: {result['unit']}")
+        print(logs)
+    elif result["action"] == "first-setup":
+        print(f"Tray icon started{pid}.")
+        print(
+            dimmed(
+                "  It keeps running after you close this terminal and starts at "
+                "login. Quit in the menu stops it until the next login; "
+                "cswap menubar --uninstall-service removes it."
+            )
+        )
+        print(f"  unit: {result['unit']}")
+        print(logs)
+    elif result["action"] == "already-running":
+        print(f"Tray icon is already running{pid}.")
+    elif result["action"] == "restarted":
+        why = (
+            "to apply the auto-switch setting"
+            if toggled
+            else "so the service runs the current build"
+        )
+        print(f"Tray icon restarted{pid} {why}.")
+    else:
+        print(f"Tray icon started{pid}.")
+    _print_menubar_auto_switch(suggest_flag=True)
+    return 0
+
+
 def main() -> None:
     """Main entry point for the CLI."""
     force_utf8_output()
@@ -2121,7 +2210,7 @@ Commands:
   %(prog)s import-usage <path>        adopt usage another machine read (list --json)
   %(prog)s tui                        interactive dashboard (also: bare %(prog)s)
   %(prog)s watch                      dashboard, opened on the live watch page
-  %(prog)s menubar                    macOS menu bar app, kept running by launchd
+  %(prog)s menubar                    menu bar (macOS) or tray icon (Linux), kept running at login
   %(prog)s menubar --service-status   is it running? does it start at login?
   %(prog)s upgrade                    self-upgrade to latest
   %(prog)s purge                      remove all claude-swap data
@@ -2263,21 +2352,25 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
             "imported accounts for this many seconds (0 lifts an earlier hold)"
         ),
     )
-    # `cswap menubar` runs the menu bar as a launchd service (launch_agent.py);
-    # these pick another operation on that service, so at most one applies.
+    # `cswap menubar` runs the menu bar as a launchd service (launch_agent.py),
+    # or the Linux tray as a systemd user unit (linux_service.py); these pick
+    # another operation on that service, so at most one applies.
     service = parser.add_mutually_exclusive_group()
     service.add_argument(
         "--install-service",
         action="store_true",
         help=(
             "With 'menubar': register the menu bar to start at login and "
-            "(re)start it now; plain 'cswap menubar' does this on first use (macOS)"
+            "(re)start it now; plain 'cswap menubar' does this on first use (macOS and Linux)"
         ),
     )
     service.add_argument(
         "--uninstall-service",
         action="store_true",
-        help="With 'menubar': stop the menu bar and remove its LaunchAgent (macOS)",
+        help=(
+            "With 'menubar': stop the menu bar and remove its LaunchAgent or "
+            "systemd unit (macOS and Linux)"
+        ),
     )
     service.add_argument(
         "--service-status",
@@ -2645,6 +2738,17 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
                 else:
                     if gone["was_loaded"] or gone["removed"]:
                         print("Removed the menu bar service, its app bundle and logs.")
+            elif sys.platform == "linux":
+                # The tray's systemd unit lives outside the directory purge removed.
+                from claude_swap import linux_service
+
+                try:
+                    gone = linux_service.uninstall()
+                except ClaudeSwitchError as e:
+                    warning(f"Tray icon service not removed: {e}", file=sys.stderr)
+                else:
+                    if gone["removed"]:
+                        print("Removed the tray icon service (cswap-menubar.service).")
         elif args.export:
             from claude_swap.transfer import export_accounts
 
@@ -2666,8 +2770,10 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
 
             sys.exit(tui_run(switcher, start="watch"))
         elif args.menubar:
+            if sys.platform == "linux":
+                sys.exit(_linux_menubar(args, switcher))
             if sys.platform != "darwin":
-                error("The menu bar is only available on macOS.")
+                error("The menu bar is only available on macOS and Linux.")
                 sys.exit(1)
             if args.install_service or args.uninstall_service or args.service_status:
                 sys.exit(_menubar_service(args))

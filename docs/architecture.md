@@ -17,7 +17,7 @@ It works on the same files and Keychain items Claude Code uses, and takes Claude
 - `cli.py`: argument parsing and one function per command. `printer.py` styles the output; `json_output.py` owns the shapes of `--json` for list, status and switch.
 - `list_view.py`: the terminal layout of `cswap list` and `cswap status`, with a usage bar per window. Piped or captured output keeps the plain layout. `usage_rows.py` walks a measurement into the rows both layouts print, and `usage_bars.py` holds the bar and the palette that this layout and the TUI paint with.
 - `tui/`: the Textual dashboard. Blocking work runs in thread workers, never on the UI loop.
-- `menubar.py`: the macOS menu bar shell. `launch_agent.py` runs it under launchd and `app_bundle.py` gives it a bundle identifier.
+- `menubar.py`: the macOS menu bar shell. `launch_agent.py` runs it under launchd and `app_bundle.py` gives it a bundle identifier. On Linux, `linux_tray.py` is the tray icon over the same helpers, `sni.py` speaks the StatusNotifierItem and dbusmenu D-Bus protocols, and `linux_service.py` runs it as a systemd user unit.
 
 **Core.**
 
