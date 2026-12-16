@@ -14,7 +14,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from claude_swap import macos_keychain
 
@@ -23,6 +23,7 @@ from claude_swap.exceptions import (
     ClaudeSwitchError,
     ConfigError,
     CredentialReadError,
+    LiveLoginNotWrittenError,
     LockError,
     SessionError,
     SignInError,
@@ -269,6 +270,9 @@ ERROR_NOTES = {
 #: Domain of the placeholder address ``add_account_from_token`` gives a token
 #: that carries no account of its own.
 TOKEN_PLACEHOLDER_DOMAIN = "@token.local"
+
+#: What became of a completed sign-in (see ``ClaudeAccountSwitcher._store_sign_in``).
+LoginOutcome = Literal["added", "updated", "kept", "unmanaged"]
 
 SENTINEL_NOTES = {
     USAGE_TOKEN_EXPIRED: "token expired — refresh deferred this pass; retries automatically",
@@ -5211,6 +5215,21 @@ class ClaudeAccountSwitcher:
         "different browser profile."
     )
 
+    def sign_in_refusal(self, account_num: str, email: str) -> str | None:
+        """Why this stored account cannot be signed in again, or None when it can."""
+        if self._account_kind(account_num) == "api_key":
+            return (
+                f"Account {account_num} is an API key, which has no sign-in. "
+                f"Replace the key with: cswap add-token --slot {account_num}"
+            )
+        if email.endswith(TOKEN_PLACEHOLDER_DOMAIN):
+            return (
+                f"Account {account_num} was added from a token and records no "
+                "account to sign in as. Add the account itself with: "
+                "cswap login"
+            )
+        return None
+
     def login_account(
         self,
         identifier: str | None = None,
@@ -5219,7 +5238,7 @@ class ClaudeAccountSwitcher:
         sso: bool = False,
         alias: str | None = None,
         open_browser: bool = False,
-    ) -> None:
+    ) -> LoginOutcome | None:
         """Sign in to an account through Claude Code and store the login.
 
         The sign-in runs in a scratch profile (see the ``signin`` module), so
@@ -5263,6 +5282,10 @@ class ClaudeAccountSwitcher:
             open_browser: Let Claude Code open the link in the default
                 browser, which signs in the account that browser already
                 holds. Without it the person opens the printed link.
+
+        Returns:
+            The outcome ``_store_sign_in`` reached, or None when the sign-in
+            was cancelled. With ``identifier`` it is always "updated".
         """
         from claude_swap import signin
 
@@ -5293,17 +5316,9 @@ class ClaudeAccountSwitcher:
                 .get("accounts", {}).get(target, {}).get("organizationName", ""),
                 target_org,
             )
-            if self._account_kind(target) == "api_key":
-                raise ValidationError(
-                    f"Account {target} is an API key, which has no sign-in. "
-                    f"Replace the key with: cswap add-token --slot {target}"
-                )
-            if hint.endswith(TOKEN_PLACEHOLDER_DOMAIN):
-                raise ValidationError(
-                    f"Account {target} was added from a token and records no "
-                    "account to sign in as. Add the account itself with: "
-                    "cswap login"
-                )
+            refusal = self.sign_in_refusal(target, hint)
+            if refusal:
+                raise ValidationError(refusal)
         elif email is not None and not self._validate_email(email):
             raise ValidationError(f"Invalid email format: {email}")
 
@@ -5323,7 +5338,7 @@ class ClaudeAccountSwitcher:
         )
         if result is None:
             print(dimmed("Sign-in cancelled. Nothing was changed."))
-            return
+            return None
 
         tag = self._get_display_tag(
             result.email, result.organization_name, result.organization_uuid
@@ -5372,7 +5387,7 @@ class ClaudeAccountSwitcher:
                 "Nothing was changed. Save it with: cswap add"
             )
             print(dimmed(self._OTHER_ACCOUNT_HINT))
-            return
+            return outcome
         if outcome == "kept":
             print(
                 f"{who} is Account {account_num}, the account Claude Code is "
@@ -5383,7 +5398,7 @@ class ClaudeAccountSwitcher:
                 "To replace its login with a new sign-in: "
                 f"cswap login {account_num}"
             ))
-            return
+            return outcome
 
         self._usage_store.clear_dead_token([account_num], {account_num: identity})
         if outcome == "added":
@@ -5399,14 +5414,14 @@ class ClaudeAccountSwitcher:
                 else "Claude Code is not signed in."
             )
             print(dimmed(f"{state} To use this account: cswap switch {account_num}"))
-            return
+            return outcome
 
         self._logger.info(
             f"Updated credentials for account {account_num} by sign-in: "
             f"{result.email}"
         )
         if activation_error is not None:
-            raise SwitchError(
+            raise LiveLoginNotWrittenError(
                 f"Account {account_num}'s stored login was updated, but the "
                 f"login Claude Code is using was not rewritten: "
                 f"{activation_error} Once that is resolved, run: cswap switch "
@@ -5419,6 +5434,7 @@ class ClaudeAccountSwitcher:
             print(dimmed("Claude Code now uses the new login."))
         if target is None:
             print(dimmed(self._OTHER_ACCOUNT_HINT))
+        return outcome
 
     def _store_sign_in(
         self,
@@ -5426,7 +5442,7 @@ class ClaudeAccountSwitcher:
         credentials: str,
         target: str | None,
         alias: str | None,
-    ) -> tuple[str, str | None, bool]:
+    ) -> tuple[LoginOutcome, str | None, bool]:
         """Decide where a completed sign-in belongs and store it there.
 
         The caller holds the locks a switch takes. The roster, the live

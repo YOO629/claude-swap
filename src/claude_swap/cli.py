@@ -11,7 +11,12 @@ import sys
 from datetime import datetime, timezone
 
 from claude_swap import __version__, paths, printer
-from claude_swap.exceptions import ClaudeSwitchError, ConfigError, SessionError
+from claude_swap.exceptions import (
+    ClaudeSwitchError,
+    ConfigError,
+    LiveLoginNotWrittenError,
+    SessionError,
+)
 from claude_swap.json_output import error_envelope
 from claude_swap.models import (
     ACCOUNT_PRIORITY_MAX,
@@ -398,11 +403,16 @@ def _person_at_terminal(args: argparse.Namespace) -> bool:
     The switcher's ``interactive`` flag: it lets the macOS Keychain migration
     wait for the permission window. False for ``--json`` (a program reads the
     result, even from a terminal) and for the menu bar app (launchd runs it),
-    and otherwise true only when stdin and stderr are both terminals: stderr
-    carries the notice that says what the window is for.
+    and otherwise ``_at_terminal()``.
     """
     if args.json or args.menubar:
         return False
+    return _at_terminal()
+
+
+def _at_terminal() -> bool:
+    """Whether stdin and stderr are both terminals: stderr carries the notice
+    that says what a system prompt is for."""
     try:
         return sys.stdin.isatty() and sys.stderr.isatty()
     except (AttributeError, ValueError):  # a closed or replaced stream
@@ -1027,6 +1037,162 @@ Examples:
     except KeyboardInterrupt:
         print(f"\n{dimmed('Operation cancelled')}")
         sys.exit(130)
+
+
+def _refresh_command(argv: list[str]) -> None:
+    """Handle `cswap refresh`: sign in again to every saved account in turn.
+
+    Walks the slots in order. Each account is named with its login expiry;
+    Enter runs ``login_account`` with its slot, s skips it and q stops the
+    walk. A cancelled or failed sign-in asks again for the same account. No
+    switch is made: a sign-in with the slot named replaces that slot's login,
+    and the live login too when the slot is the active one. Pre-dispatched
+    before the main parser for the same reason as `alias`.
+    """
+    parser = argparse.ArgumentParser(
+        prog=f"{_prog_name()} refresh",
+        description=(
+            "Sign in again to every saved account, one at a time. Enter signs "
+            "in, s skips, q stops."
+        ),
+    )
+    parser.add_argument("--debug", action="store_true", help="Enable debug logging")
+    args = parser.parse_args(argv)
+
+    accounts: tuple = ()
+    states: dict[str, str] = {}
+    try:
+        # Built as `cswap login` builds it: refresh has no --json and no menu
+        # bar mode, so the person-at-terminal rule is the terminal check alone.
+        switcher = ClaudeAccountSwitcher(debug=args.debug, interactive=_at_terminal())
+        _guard_root(switcher)
+        accounts = switcher.accounts_snapshot(fetch=set()).accounts
+        if not accounts:
+            print("No accounts are saved yet. Add one with: cswap login")
+            return
+        for position, account in enumerate(accounts, 1):
+            state = _refresh_account(switcher, account, f"[{position}/{len(accounts)}]")
+            states[account.number] = state
+            if state == "not reached":
+                break
+    except ClaudeSwitchError as e:
+        error(f"Error: {e}")
+        sys.exit(1)
+    except KeyboardInterrupt:
+        print(f"\n{_refresh_tally(accounts, states)}")
+        print(f"\n{dimmed('Operation cancelled')}")
+        sys.exit(130)
+    print(f"\n{_refresh_tally(accounts, states)}")
+
+
+#: What a refresh prompt answer means, after stripping and lower-casing.
+_REFRESH_ANSWERS = {"": "sign_in", "s": "skip", "q": "quit"}
+
+
+def _ask_refresh(prompt: str) -> str:
+    """The person's answer as "sign_in", "skip" or "quit"; the end of input
+    counts as "quit"."""
+    while True:
+        try:
+            answer = input(prompt).strip().lower()
+        except EOFError:
+            print()
+            return "quit"
+        if answer in _REFRESH_ANSWERS:
+            return _REFRESH_ANSWERS[answer]
+        print("Type Enter, s or q.")
+
+
+def _expiry_text(expires_at: float) -> str:
+    """When a login ends, as "expired CLOCK" or "expires CLOCK, in COUNTDOWN"."""
+    from claude_swap import oauth
+
+    clock = oauth.login_expiry_clock(expires_at)
+    left = expires_at - datetime.now(timezone.utc).timestamp()
+    if left <= 0:
+        return f"expired {clock}"
+    return f"expires {clock}, in {oauth.format_countdown(left)}"
+
+
+def _login_state(account) -> str:
+    """A saved account's login as the refresh walk names it."""
+    from claude_swap.json_output import USAGE_RELOGIN_REQUIRED
+
+    if account.usage.sentinel == USAGE_RELOGIN_REQUIRED:
+        return "re-login needed"
+    if account.login_expires_at is None:
+        return "expiry unknown"
+    return _expiry_text(account.login_expires_at)
+
+
+def _refresh_account(switcher: ClaudeAccountSwitcher, account, position: str) -> str:
+    """Name one account and sign it in again if the person asks.
+
+    Returns its end state: "refreshed", "skipped", "without sign-in", or
+    "not reached" when the person stopped the walk here.
+    """
+    label = f"{accent(account.alias)} ({account.email})" if account.alias else account.email
+    markers = "".join(
+        f" {muted(marker)}"
+        for marker, shown in (("(active)", account.is_active), ("(disabled)", account.disabled))
+        if shown
+    )
+    print(
+        f"\n{position} Account {account.number}: {label} "
+        f"{muted(f'[{account.display_tag}]')}{markers}"
+    )
+    print(f"  login: {_login_state(account)}")
+    refusal = switcher.sign_in_refusal(account.number, account.email)
+    if refusal:
+        print(f"  {dimmed('no sign-in: ' + refusal)}")
+        return "without sign-in"
+
+    prompt = "Enter = sign in · s = skip · q = quit: "
+    while True:
+        answer = _ask_refresh(prompt)
+        if answer == "skip":
+            return "skipped"
+        if answer == "quit":
+            return "not reached"
+        try:
+            outcome = switcher.login_account(account.number)
+        except LiveLoginNotWrittenError as e:
+            # The slot holds the new login, so a second sign-in would add
+            # nothing; the message says how to finish.
+            error(f"Error: {e}")
+            return "refreshed"
+        except ClaudeSwitchError as e:
+            error(f"Error: {e}")
+            outcome = None
+        if outcome == "updated":
+            break
+        prompt = "Enter = try again · s = skip · q = quit: "
+
+    fresh = next(
+        (a for a in switcher.accounts_snapshot(fetch=set()).accounts if a.number == account.number),
+        None,
+    )
+    expires = fresh.login_expires_at if fresh is not None else None
+    if expires is None:
+        print(f"{accent('Refreshed')} Account {account.number}.")
+    else:
+        print(
+            f"{accent('Refreshed')} Account {account.number}: "
+            f"login now {_expiry_text(expires)}"
+        )
+    return "refreshed"
+
+
+def _refresh_tally(accounts: tuple, states: dict[str, str]) -> str:
+    """One line counting how each account ended; an account the walk never
+    reached counts as "not reached"."""
+    ended = [states.get(account.number, "not reached") for account in accounts]
+    counts = [
+        f"{ended.count(state)} {state}"
+        for state in ("refreshed", "skipped", "without sign-in", "not reached")
+        if ended.count(state)
+    ]
+    return f"Done: {', '.join(counts)}."
 
 
 def _alias_command(argv: list[str]) -> None:
@@ -2153,6 +2319,9 @@ def main() -> None:
     if argv and argv[0] == "move":
         _move_command(argv[1:])
         return
+    if argv and argv[0] == "refresh":
+        _refresh_command(argv[1:])
+        return
 
     # Bare `cswap` in an interactive terminal opens the TUI dashboard (like
     # lazygit/k9s). TTY-gated on both ends so scripts and pipes keep getting
@@ -2179,6 +2348,7 @@ Commands:
   %(prog)s add                        add the account Claude Code is signed in as
   %(prog)s login                      sign in to another account and add it; the active one stays
   %(prog)s login <num|email>          sign in again as a stored account
+  %(prog)s refresh                    sign in again to every saved account, one by one
   %(prog)s add-token [TOKEN|-]        register a setup-token or API key
   %(prog)s remove <num|email>         remove an account
   %(prog)s disable <num|email>        hold an account out of auto-rotation

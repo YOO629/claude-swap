@@ -37,6 +37,13 @@ class SwitchError(ClaudeSwitchError):
     pass
 
 
+class LiveLoginNotWrittenError(SwitchError):
+    """A sign-in was saved to its slot, but the login Claude Code is using
+    could not be rewritten with it."""
+
+    pass
+
+
 class SessionError(ClaudeSwitchError):
     """Error setting up or launching a session-mode profile."""
 

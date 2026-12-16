@@ -697,3 +697,45 @@ def test_the_relogin_note_names_the_account_when_it_is_known():
     assert sentinel_note(USAGE_RELOGIN_REQUIRED).endswith("run: cswap login")
     assert sentinel_note(USAGE_API_KEY, 3) == SENTINEL_NOTES[USAGE_API_KEY]
     assert sentinel_note("some other state", 3) == "some other state"
+
+
+
+# -- what login_account returns ------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("stored", "identifier", "signed_in", "expected"),
+    [
+        (((1, A),), None, B, "added"),
+        (((1, A), (2, B)), "2", B, "updated"),
+        (((1, A),), None, A, "kept"),
+        ((), None, A, "unmanaged"),
+        (((1, A),), "1", None, None),
+    ],
+)
+def test_login_account_returns_what_became_of_the_sign_in(
+    temp_home: Path, stored, identifier, signed_in, expected
+):
+    s = _switcher(temp_home, stored=stored)
+    result = _sign_in(*signed_in) if signed_in is not None else None
+
+    with patch("claude_swap.signin.run", return_value=result):
+        assert s.login_account(identifier) == expected
+
+
+def test_sign_in_refusal_names_the_slots_that_cannot_sign_in(temp_home: Path):
+    s = _switcher(temp_home, live=None, stored=())
+    s.add_account_from_token("sk-ant-api03-key")
+    s.add_account_from_token("sk-ant-oat01-setup")
+    s = _switcher(temp_home, live=None, stored=((3, A),))
+    accounts = s._get_sequence_data()["accounts"]
+
+    assert s.sign_in_refusal("1", accounts["1"]["email"]) == (
+        "Account 1 is an API key, which has no sign-in. "
+        "Replace the key with: cswap add-token --slot 1"
+    )
+    assert s.sign_in_refusal("2", accounts["2"]["email"]) == (
+        "Account 2 was added from a token and records no account to sign in "
+        "as. Add the account itself with: cswap login"
+    )
+    assert s.sign_in_refusal("3", "a@example.com") is None
